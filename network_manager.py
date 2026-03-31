@@ -4,9 +4,10 @@ import torch.optim as optim
 import torch.nn as nn
 import torch.nn.functional as F
 import os
+import numpy as np
 from system_config import SystemConfig
 
-from helpers import abstract_state_action_merge, value_transform, reward_transform
+from helpers import value_transform, reward_transform
 
 # Class for the representation network
 # Takes the raw game state (batch, input_channels, H, W) and produces an abstract
@@ -15,6 +16,7 @@ from helpers import abstract_state_action_merge, value_transform, reward_transfo
 class RepNet(nn.Module):
     def __init__(self, input_channels: int, hidden_channels: int):
         super().__init__()
+        self.input_channels = input_channels
         self.layers = nn.Sequential(
             nn.Conv2d(input_channels, hidden_channels, kernel_size=3, padding=1),
             nn.ReLU(),
@@ -30,7 +32,10 @@ class RepNet(nn.Module):
         if x.dim() == 2:
             x = x.unsqueeze(0).unsqueeze(0)
         elif x.dim() == 3:
-            x = x.unsqueeze(1)
+            if x.shape[0] == self.input_channels:
+                x = x.unsqueeze(0)
+            else:
+                x = x.unsqueeze(1)
         x = x.float()
         return self.layers(x)
 
@@ -53,18 +58,43 @@ class PolNet(nn.Module):
 
 
 # Class for the dynamics network
-# Takes an abstract state and an action as input and produces the next abstract state
+# Takes an abstract state (B, C, H, W) and an action, produces the next abstract state (B, C, H, W).
+# The action is encoded as one-hot spatial planes concatenated channel-wise with the abstract state.
+# This is the standard MuZero approach: dynamics stay spatial so the network can learn
+# position-aware transitions (e.g. paddle-moved-left) without flattening to a huge MLP.
 class DynNet(nn.Module):
-    def __init__(self, abstract_action_input, hidden_layer, abstract_output):
+    def __init__(self, hidden_channels: int, num_actions: int):
         super().__init__()
+        self.num_actions = num_actions
+        # Input channels: abstract state channels + one channel per action (one-hot plane)
         self.layers = nn.Sequential(
-            nn.Linear(abstract_action_input, hidden_layer),
+            nn.Conv2d(hidden_channels + num_actions, hidden_channels * 2, kernel_size=3, padding=1),
             nn.ReLU(),
-            nn.Linear(hidden_layer, abstract_output),
-            nn.Tanh()
+            nn.Conv2d(hidden_channels * 2, hidden_channels, kernel_size=3, padding=1),
+            nn.ReLU(),
         )
 
-    def forward(self, x):
+    def _action_planes(self, action, B: int, H: int, W: int, device) -> torch.Tensor:
+        """Convert action(s) to one-hot spatial planes of shape (B, num_actions, H, W)."""
+        planes = torch.zeros(B, self.num_actions, H, W, device=device)
+        if isinstance(action, (list, tuple, np.ndarray)):
+            for i, a in enumerate(action):
+                planes[i, int(a)] = 1.0
+        elif isinstance(action, torch.Tensor):
+            action = action.long()
+            if action.dim() == 0:
+                planes[:, action.item()] = 1.0
+            else:
+                for i, a in enumerate(action):
+                    planes[i, a.item()] = 1.0
+        else:
+            planes[:, int(action)] = 1.0
+        return planes
+
+    def forward(self, abstract_state: torch.Tensor, action) -> torch.Tensor:
+        B, C, H, W = abstract_state.shape
+        action_planes = self._action_planes(action, B, H, W, abstract_state.device)
+        x = torch.cat([abstract_state, action_planes], dim=1)
         return self.layers(x)
 
 
@@ -86,18 +116,21 @@ class ValNet(nn.Module):
 
 
 # Class for the reward network
-# Takes an abstract state as input and produces a reward estimate for next state
+# Takes the same (abstract_state || action_planes) tensor used by DynNet,
+# applies global average pooling, then predicts the immediate reward as a scalar.
 class RewNet(nn.Module):
-    def __init__(self, abstract_action_input, hidden_layer):
+    def __init__(self, hidden_channels: int, num_actions: int, hidden_layer: int):
         super().__init__()
-        self.layers = nn.Sequential(
-            nn.Linear(abstract_action_input, hidden_layer),
+        self.pool = nn.AdaptiveAvgPool2d((1, 1))
+        self.fc = nn.Sequential(
+            nn.Linear(hidden_channels + num_actions, hidden_layer),
             nn.ReLU(),
             nn.Linear(hidden_layer, 1),
         )
 
-    def forward(self, x):
-        return self.layers(x)
+    def forward(self, state_action: torch.Tensor) -> torch.Tensor:
+        # state_action: (B, hidden_channels + num_actions, H, W)
+        return self.fc(self.pool(state_action).flatten(1))
 
 
 # Class for the initial inference network
@@ -126,11 +159,14 @@ class RecurrentInferenceNet(nn.Module):
         self.val_net = val_net
         self.rew_net = rew_net
 
-    def forward(self, abstract_action_input):
-        next_abstract_state = self.dyn_net(abstract_action_input)
+    def forward(self, abstract_state: torch.Tensor, action):
+        B, C, H, W = abstract_state.shape
+        action_planes = self.dyn_net._action_planes(action, B, H, W, abstract_state.device)
+        state_action = torch.cat([abstract_state, action_planes], dim=1)
+        next_abstract_state = self.dyn_net.layers(state_action)
         policy = self.pol_net(next_abstract_state)
         value = self.val_net(next_abstract_state)
-        reward = self.rew_net(abstract_action_input)
+        reward = self.rew_net(state_action)
         return next_abstract_state, policy, value, reward
 
 
@@ -151,10 +187,10 @@ class NetworkManager(nn.Module):
         self.val_zone = 2 * self.value_support + 1 # Number of categorical bins in support [-value_support, ..., +value_support]
 
         self.rep_net = rep_net if rep_net is not None else RepNet(system_config.repnet_input_channels, system_config.repnet_hidden_channels)
-        self.dyn_net = dyn_net if dyn_net is not None else DynNet(system_config.abstract_action_input_size, system_config.hidden_layer_size, system_config.abstract_state_size)
+        self.dyn_net = dyn_net if dyn_net is not None else DynNet(system_config.repnet_hidden_channels, system_config.action_space_size)
         self.pol_net = pol_net if pol_net is not None else PolNet(system_config.abstract_state_size, system_config.hidden_layer_size, system_config.action_space_size)
         self.val_net = val_net if val_net is not None else ValNet(system_config.abstract_state_size, system_config.hidden_layer_size, self.val_zone)
-        self.rew_net = rew_net if rew_net is not None else RewNet(system_config.abstract_action_input_size, system_config.hidden_layer_size)
+        self.rew_net = rew_net if rew_net is not None else RewNet(system_config.repnet_hidden_channels, system_config.action_space_size, system_config.hidden_layer_size)
 
         self.initial_inference_net = InitialInferenceNet(self.rep_net, self.pol_net, self.val_net)
         self.recurrent_inference_net = RecurrentInferenceNet(self.dyn_net, self.pol_net, self.val_net, self.rew_net)
@@ -166,8 +202,7 @@ class NetworkManager(nn.Module):
 
     # Function for recurrent inference of the game state, producing the next abstract state, policy, value and reward
     def recurrent_inference(self, abstract_state, action):
-        abstract_action_input = abstract_state_action_merge(abstract_state, action)
-        next_abstract_state, policy, value, reward = self.recurrent_inference_net(abstract_action_input)
+        next_abstract_state, policy, value, reward = self.recurrent_inference_net(abstract_state, action)
         return next_abstract_state, policy, value_transform(value, self.val_zone), reward_transform(reward)
 
     # Function for saving all learned parameters for later inference-only runs.

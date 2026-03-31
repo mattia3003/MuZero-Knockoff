@@ -19,36 +19,7 @@ def load_environment(environment: str):
 def scale_grad(tensor, scale):
     return tensor * scale + tensor.detach() * (1 - scale)
 
-# Function for combining abstract state and action into a single input.
-# abstract_state is (batch, hidden_channels, H, W); it is flattened to (batch, ABSTRACT_STATE_SIZE)
-# before being concatenated with the one-hot action to produce (batch, ABSTRACT_ACTION_INPUT_SIZE).
-def abstract_state_action_merge(abstract_state: torch.Tensor, action: int) -> torch.Tensor:
-    flat_state = abstract_state.flatten(start_dim=1)  # (batch, hidden_channels * H * W)
 
-    if not isinstance(action, torch.Tensor):
-        action = torch.tensor(action, device=flat_state.device)
-    else:
-        action = action.to(flat_state.device)
-
-    action = action.long()
-
-    # Support both scalar action (single unroll step in MCTS) and batched actions (training).
-    if action.dim() == 0:
-        action_one_hot = torch.nn.functional.one_hot(
-            action, num_classes=ACTION_SPACE_SIZE
-        ).float().unsqueeze(0).expand(flat_state.size(0), -1)
-    elif action.dim() == 1:
-        if action.size(0) != flat_state.size(0):
-            raise ValueError(
-                f"Action batch size ({action.size(0)}) must match state batch size ({flat_state.size(0)})."
-            )
-        action_one_hot = torch.nn.functional.one_hot(
-            action, num_classes=ACTION_SPACE_SIZE
-        ).float()
-    else:
-        raise ValueError(f"Unsupported action shape: {tuple(action.shape)}")
-
-    return torch.cat((flat_state, action_one_hot), dim=-1)  # (batch, ABSTRACT_ACTION_INPUT_SIZE)
 
 
 
@@ -130,9 +101,14 @@ def softmax_with_temperature(visits, temp):
 
 # Class for storing current minimal and maximal value in a search tree
 class MinMax():
-    def __init__(self):
-        self.min = MIN_VALUE
-        self.max = MAX_VALUE
+    def __init__(self, min_value_range: float = 1.0):
+        # Initialize with sentinel values so the range adapts to the actual values
+        # seen in each MCTS tree, exactly as the MuZero pseudocode specifies.
+        # With fixed [-200, 200] bounds, any value near 0 normalizes to ≈ 0.5,
+        # making all actions look identical and locking entropy at ln(3).
+        self.min = float('inf')
+        self.max = float('-inf')
+        self.min_value_range = min_value_range
 
     def update(self, value):
         if value < self.min:
@@ -141,10 +117,19 @@ class MinMax():
             self.max = value
 
     def normalize(self, value):
+        # Enforce a minimum effective range equal to min_value_range.
+        # Without this, tiny differences in a random network's outputs (e.g. 0.003 vs 0.004)
+        # are magnified to the full [0, 1] range, making MCTS decisive about pure noise
+        # from the very first game. This causes policy collapse to whichever action the
+        # random weights happened to slightly prefer, before any real learning occurs.
+        # Once the trained network produces value differences larger than min_value_range
+        # (roughly "near a coin vs not"), the actual tree range exceeds the floor and
+        # MinMax adapts normally.
+        effective_range = max(self.max - self.min, self.min_value_range)
         if self.max > self.min:
-            return (value - self.min) / (self.max - self.min)
+            return (value - self.min) / effective_range
         else:
-            return 0.5 # If all values are the same, return a neutral normalized value
+            return 0.5
 
 
 
@@ -164,7 +149,7 @@ class PlotTrainingResults():
         plt.plot(size, self.policy_loss, label="Policy loss", color="r")
         plt.plot(size, self.value_loss, label="Value loss", color="g")
         plt.plot(size, self.reward_loss, label="Reward loss", color="b")
-        plt.xlabel("Episode", fontsize=15)
+        plt.xlabel("training steps", fontsize=15)
         plt.ylabel("Loss", fontsize=15)
         plt.savefig("individual_losses.png")
 
@@ -172,7 +157,7 @@ class PlotTrainingResults():
         size = np.arange(len(self.total_loss))
         plt.figure()
         plt.plot(size, self.total_loss, label="Total loss", color="k")
-        plt.xlabel("Episode", fontsize=15)
+        plt.xlabel("training steps", fontsize=15)
         plt.ylabel("Loss", fontsize=15)
         plt.savefig("total_loss.png")
 

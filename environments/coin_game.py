@@ -2,36 +2,55 @@ import numpy as np
 
 # Grid notation:
 # 0 = empty
-# 3 = coin (corresponds to reward for collecting the coin)
-# -5 = bomb (corresponds to penalty for collecting the bomb)
+# 3 = coin marker on grid (reward defined by self.coin_reward)
+# -5 = bomb marker on grid (penalty defined by self.bomb_penalty)
 # 1 = paddle (agent) 
 
 class CoinGame():
     def __init__(self, grid_size: int, grid_state: np.ndarray = None):
         self.grid_size = grid_size
-        self.coin_rate = 0.1
-        self.bomb_rate = 0.05
+        # Curriculum-friendly spawn process: at most one object appears per step.
+        self.spawn_probability = 0.4   # enough coins that staying-still is clearly suboptimal vs tracking them
+        self.coin_spawn_probability = 1.0  # coins only for now: bombs add conflicting gradients that prevent policy learning
+
+        self.coin_reward = 1
+        self.bomb_penalty = -2
+
+        # End episodes that become clearly bad to improve learning signal.
+        self.termination_reward_threshold = -20
+        self.cumulative_reward = 0
+        self.done = False
 
         if grid_state is None:
             self.grid_state = np.zeros((grid_size, grid_size), dtype=int)
-
-            # Place the paddle at the bottom center of the grid
-            self.grid_state[self.grid_size - 1, self.grid_size // 2] = 1
-            self.grid_state[self.grid_size - 1, self.grid_size // 2 - 1] = 1
-            self.grid_state[self.grid_size - 1, self.grid_size // 2 + 1] = 1
+            self.paddle_center = self.grid_size // 2
+            self._place_paddle(self.paddle_center)
         else:
             self.grid_state = grid_state
+            paddle_columns = np.where(self.grid_state[self.grid_size - 1] == 1)[0]
+            if paddle_columns.size > 0:
+                self.paddle_center = int(np.round(np.mean(paddle_columns)))
+            else:
+                self.paddle_center = self.grid_size // 2
+
+    def _place_paddle(self, center_column: int):
+        bottom_row = self.grid_size - 1
+        self.grid_state[bottom_row] = 0
+        self.grid_state[bottom_row, center_column - 1:center_column + 2] = 1
     
     # Function for taking an action in the environment
     def take_action(self, action: int) -> int:
         reward = self.update_state(action)
+        self.cumulative_reward += reward
+        if self.cumulative_reward <= self.termination_reward_threshold:
+            self.done = True
         #print(f"Action taken: {action}")
         #print(f"reward collected: {reward}") 
         return reward
     
     # Function to check if the episode has terminated
     def terminal(self) -> bool:
-        return False
+        return self.done
 
     # Function to return the legal actions for the current state
     def legal_actions(self) -> list[int]:
@@ -39,9 +58,14 @@ class CoinGame():
         # 0 = left, 1 = right, 2 = stay
         return [0, 1, 2]
 
-    # Function to create an image representation of the current state
+    # Function to create a channelized state representation for the network.
+    # Channel order: 0 = paddle, 1 = coin, 2 = bomb.
     def find_state(self) -> np.ndarray:
-        return self.grid_state
+        state = np.zeros((3, self.grid_size, self.grid_size), dtype=np.float32)
+        state[0] = (self.grid_state == 1).astype(np.float32)
+        state[1] = (self.grid_state == 3).astype(np.float32)
+        state[2] = (self.grid_state == -5).astype(np.float32)
+        return state
     
     # Function to update the grid state based on the current state of the game
     def update_state(self, action: int) -> int:
@@ -49,11 +73,13 @@ class CoinGame():
 
         # Move agent based on the action taken
         if action == 0: # left
-            # Move the paddle left
-            self.grid_state[self.grid_size - 1] = np.roll(self.grid_state[self.grid_size - 1], shift=-1)
+            # Clamp at the edge instead of wrapping around.
+            self.paddle_center = max(1, self.paddle_center - 1)
+            self._place_paddle(self.paddle_center)
         elif action == 1: # right
-            # Move the paddle right
-            self.grid_state[self.grid_size - 1] = np.roll(self.grid_state[self.grid_size - 1], shift=1)
+            # Clamp at the edge instead of wrapping around.
+            self.paddle_center = min(self.grid_size - 2, self.paddle_center + 1)
+            self._place_paddle(self.paddle_center)
         elif action == 2: # stay
             pass
             
@@ -61,10 +87,10 @@ class CoinGame():
         for x in range(self.grid_size):
             if self.grid_state[self.grid_size - 1, x] == 1: # if there is a part of the paddle at this position
                 if self.grid_state[self.grid_size - 2, x] == 3: # if there is a coin above the paddle
-                    reward += 3 # collect the coin and add the reward
+                    reward += self.coin_reward # collect the coin and add the reward
                     self.grid_state[self.grid_size - 2, x] = 0 # remove the coin from the grid
                 elif self.grid_state[self.grid_size - 2, x] == -5: # if there is a bomb above the paddle
-                    reward -= 5 # collect the bomb and add the penalty
+                    reward += self.bomb_penalty # collect the bomb and add the penalty
                     self.grid_state[self.grid_size - 2, x] = 0 # remove the bomb from the grid
         
         # Move all coins and bombs down by one cell except for the bottom row
@@ -72,14 +98,13 @@ class CoinGame():
         self.grid_state[:-1] = np.roll(self.grid_state[:-1], shift=1, axis=0)
         self.grid_state[0] = 0
 
-        # Add new coins and bombs to the top row based on the coin rate and bomb rate
-        for x in range(self.grid_size):
-            if np.random.rand() < 0.5: # 50% chance to do coin check or bomb check
-                if np.random.rand() < self.coin_rate:
-                    self.grid_state[0, x] = 3 # place a coin
+        # Spawn at most one object per step to reduce transition noise.
+        if np.random.rand() < self.spawn_probability:
+            spawn_column = np.random.randint(0, self.grid_size)
+            if np.random.rand() < self.coin_spawn_probability:
+                self.grid_state[0, spawn_column] = 3
             else:
-                if np.random.rand() < self.bomb_rate:
-                    self.grid_state[0, x] = -5 # place a bomb
+                self.grid_state[0, spawn_column] = -5
 
         return reward
     
