@@ -11,13 +11,11 @@ class SystemConfig():
         self.action_space_size: int = ACTION_SPACE_SIZE
         self.grid_size: int = GRID_SIZE
         self.max_moves: int = MAX_MOVES
-        self.single_player: bool = SINGLE_PLAYER
 
         # Neural network parameters
         self.repnet_input_channels: int = REPNET_INPUT_CHANNELS
         self.repnet_hidden_channels: int = REPNET_HIDDEN_CHANNELS
         self.abstract_state_size: int = ABSTRACT_STATE_SIZE
-        self.abstract_action_input_size: int = ABSTRACT_ACTION_INPUT_SIZE
         self.hidden_layer_size: int = HIDDEN_LAYER_SIZE
         self.learning_rate: float = LEARNING_RATE
         self.batch_size: int = BATCH_SIZE
@@ -30,6 +28,7 @@ class SystemConfig():
         self.exploration_fraction: float = EXPLORATION_FRACTION
         self.min_value: int = MIN_VALUE
         self.max_value: int = MAX_VALUE
+        self.min_value_range: float = MIN_VALUE_RANGE
         self.softmax_temperature: float = SOFTMAX_TEMPERATURE
 
         # Reinforcement learning parameters

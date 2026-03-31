@@ -73,7 +73,9 @@ class Game():
                 targets.append((value, prev_reward, self.child_visits[index]))
                 actions.append(self.action_history[index])
             else:
-                targets.append((0, prev_reward, np.array([1.0 / self.action_space_size] * self.action_space_size)))
+                # For absorbing states, do not force a uniform policy target.
+                # A zero-vector target is later masked out of policy loss.
+                targets.append((0, prev_reward, np.zeros(self.action_space_size, dtype=np.float32)))
                 actions.append(np.random.choice(self.legal_actions()))
         
         return targets, actions

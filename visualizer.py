@@ -32,13 +32,23 @@ class Visualizer():
     def update_grid(self, grid_state: np.ndarray):
         self.ax.clear()
         self.create_grid()
+
+        # Support both legacy single-grid encoding and channelized encoding.
+        if grid_state.ndim == 3 and grid_state.shape[0] >= 3:
+            display_grid = np.zeros((self.grid_size, self.grid_size), dtype=np.int8)
+            display_grid[grid_state[1] > 0.5] = 3
+            display_grid[grid_state[2] > 0.5] = -5
+            display_grid[grid_state[0] > 0.5] = 1
+        else:
+            display_grid = grid_state
+
         for row in range(self.grid_size):
             for column in range(self.grid_size):
-                if grid_state[row, column] == 3:  # Coin
+                if display_grid[row, column] == 3:  # Coin
                     self.place_coin(column, row)
-                elif grid_state[row, column] == -5:  # Bomb
+                elif display_grid[row, column] == -5:  # Bomb
                     self.place_bomb(column, row)
-                elif grid_state[row, column] == 1:  # Paddle
+                elif display_grid[row, column] == 1:  # Paddle
                     self.place_paddle(column, row)
     
     def display(self):
@@ -48,8 +58,10 @@ class Visualizer():
 if __name__ == "__main__":
     visualizer = Visualizer(10)
     visualizer.create_grid()
-    visualizer.place_paddle(4, visualizer.grid_size - 1)
-    visualizer.place_paddle(5, visualizer.grid_size - 1)
+    center = visualizer.grid_size // 2
+    visualizer.place_paddle(center - 1, visualizer.grid_size - 1)
+    visualizer.place_paddle(center, visualizer.grid_size - 1)
+    visualizer.place_paddle(center + 1, visualizer.grid_size - 1)
     for _ in range(5):  # Place 5 coins randomly on the grid
         x = np.random.randint(0, visualizer.grid_size)
         y = np.random.randint(0, visualizer.grid_size)
