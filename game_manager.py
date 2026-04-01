@@ -2,16 +2,17 @@ import random
 from system_config import SystemConfig
 from game import Game
 
+# Class for managing the replay buffer of completed games and sampling batches of game data for training the neural network
 class GameManager():
     def __init__(self, system_config: SystemConfig):
-        self.batch_size = system_config.batch_size
-        self.buffer_size = system_config.buffer_size
-        self.unrolled_steps = system_config.unrolled_steps
-        self.temporal_difference_steps = system_config.temporal_difference_steps
+        self.batch_size: int = system_config.batch_size
+        self.buffer_size: int = system_config.buffer_size
+        self.unrolled_steps: int = system_config.unrolled_steps
+        self.temporal_difference_steps: int = system_config.temporal_difference_steps
         self.played_games: list[Game] = []
 
     # Function for storing a completed game in the replay buffer for training the neural network
-    def store_game(self, game: Game):
+    def store_game(self, game: Game) -> None:
         if len(self.played_games) >= self.buffer_size:
             self.played_games.pop(0)
         self.played_games.append(game)

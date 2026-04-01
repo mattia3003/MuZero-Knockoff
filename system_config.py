@@ -1,13 +1,17 @@
 from globals import *
 
+# Class for holding the system configuration parameters
 class SystemConfig():
     def __init__(self):
         
         # Demonstration parameters
         self.visualize: bool = VISUALIZE
+        self.plot_demo_results: bool = PLOT_DEMO_RESULTS
+        self.demo_runs: int = DEMO_RUNS
 
         # Environment parameters
         self.environment: str = ENVIRONMENT
+        self.coingame_value_diagnostic: bool = COINGAME_VALUE_DIAGNOSTIC
         self.action_space_size: int = ACTION_SPACE_SIZE
         self.grid_size: int = GRID_SIZE
         self.max_moves: int = MAX_MOVES

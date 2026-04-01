@@ -3,8 +3,6 @@ import torch.nn.functional as F
 import numpy as np
 import os
 
-import matplotlib.pyplot as plt
-
 from system_config import SystemConfig
 from network_manager import NetworkManager
 from game_manager import GameManager
@@ -14,51 +12,9 @@ from visualizer import Visualizer
 from helpers import MinMax, PlotTrainingResults, inverse_value_transform, scale_grad
 
 
-def value_diagnostic(system_config: SystemConfig, network_manager: NetworkManager):
-    """
-    Evaluates two controlled states after each reporting epoch to verify the
-    value network is learning meaningful spatial relationships:
-      - V(coin_near): paddle centred, one coin directly above the paddle.
-      - V(empty):     same paddle, no coins at all.
-    If the value network is healthy, V(coin_near) should exceed V(empty) and
-    grow larger over training.  Also prints the one-step-ahead value predicted
-    by DynNet+ValNet for each action from the near-coin state, which tells us
-    whether DynNet is differentiating actions.
-    """
-    g = system_config.grid_size
-    c = g // 2  # paddle centre column
-
-    # State A: coin one row above the paddle centre
-    state_near = np.zeros((3, g, g), dtype=np.float32)
-    state_near[0, g - 1, c - 1:c + 2] = 1.0   # paddle (3 cells wide)
-    state_near[1, g - 2, c]            = 1.0   # coin directly above centre
-
-    # State B: same paddle, no coins
-    state_empty = np.zeros((3, g, g), dtype=np.float32)
-    state_empty[0, g - 1, c - 1:c + 2] = 1.0
-
-    network_manager.eval()
-    with torch.no_grad():
-        abs_near, _, v_near, _ = network_manager.initial_inference(torch.from_numpy(state_near))
-        _,        _, v_empty, _ = network_manager.initial_inference(torch.from_numpy(state_empty))
-        v_near  = float(np.asarray(v_near).flat[0])
-        v_empty = float(np.asarray(v_empty).flat[0])
-
-        action_names = ['left', 'right', 'stay']
-        v_next = []
-        for a in range(system_config.action_space_size):
-            _, _, v_a, _ = network_manager.recurrent_inference(abs_near, a)
-            v_next.append(float(np.asarray(v_a).flat[0]))
-    network_manager.train()
-
-    act_str = '  '.join(
-        f"V_{action_names[i]}={v_next[i]:+.3f}" for i in range(system_config.action_space_size)
-    )
-    print(f"  [Diag] V(coin_near)={v_near:+.3f}  V(empty)={v_empty:+.3f}  "
-          f"diff={v_near - v_empty:+.3f}  |  {act_str}")
-
-
 # Function for running the entire RL system
+# When training a model with rl_system.py, the best checkpoint is saved whenever a new best score is achieved, 
+# and the final checkpoint is saved at the end of training
 def run_system():
     print("Running the RL system...")
     system_config = SystemConfig()
@@ -67,8 +23,9 @@ def run_system():
     training_data = PlotTrainingResults()
 
     optimizer = torch.optim.Adam(network_manager.parameters(), lr=system_config.learning_rate)
-    # Fixed LR: the cosine scheduler caused the network to lock into wrong behaviours
-    # too early (LR decays to ~0.0001 by epoch 20, before the policy has stabilised).
+
+    best_eval_score = -float('inf')
+    best_checkpoint_path = os.path.join("checkpoints", "best_network_manager.pt")
 
     for epoch in range(system_config.epochs):
         print(f"Starting epoch {epoch + 1}/{system_config.epochs}...")
@@ -77,18 +34,34 @@ def run_system():
         print("Training the neural network...")
         mean_entropy = train_network(system_config, network_manager, game_manager, optimizer, training_data)
 
-        # Greedy eval: one game with no noise, temp=0. This is the real performance signal.
-        print("Playing evaluation game...")
-        eval_game = play_game(system_config, network_manager, training=False)
-        eval_score = sum(eval_game.reward_history)
-        print(f"Epoch {epoch + 1:2d} | train reward: {mean_reward:6.1f} | eval score: {eval_score:5.1f} | target entropy: {mean_entropy:.3f}")
-        if (epoch + 1) % 5 == 0 or epoch == 0:
-            value_diagnostic(system_config, network_manager)
+        # Greedy eval: 3 games with no noise, temp=0. Averaging over 3 reduces spawn-luck
+        # variance by ~√3 compared to a single game, giving a more reliable checkpoint signal
+        print("Playing evaluation games...")
+        eval_scores = [sum(play_game(system_config, network_manager, training=False).reward_history)
+                       for _ in range(3)]
+        eval_score = float(np.mean(eval_scores))
+        print(f"Epoch {epoch + 1:2d} | train reward: {mean_reward:6.1f} | eval score: {eval_score:5.1f} "
+              f"(games: {eval_scores}) | target entropy: {mean_entropy:.3f}")
+        
+        # Run diagnostic every 5th epoch for Coin Game values if enabled in config and environment is Coin Game 
+        # This checks the predicted values for two controlled states to verify that the value network is learning meaningful spatial relationships
+        if system_config.coingame_value_diagnostic and system_config.environment == 'CoinGame':
+            if (epoch + 1) % 5 == 0 or epoch == 0:
+                value_diagnostic(system_config, network_manager)
+
+        # Save the best-performing checkpoint so the demo always uses the peak model
+        if eval_score > best_eval_score:
+            best_eval_score = eval_score
+            network_manager.save_checkpoint(best_checkpoint_path)
+            print(f"  New best eval score: {eval_score:.1f} — best checkpoint saved.")
+
         print(f"Finished epoch {epoch + 1}/{system_config.epochs}.")
     
+    # Save final checkpoint at the end of training
     checkpoint_path = os.path.join("checkpoints", "network_manager.pt")
     network_manager.save_checkpoint(checkpoint_path)
-    print(f"Saved model checkpoint to {checkpoint_path}")
+    print(f"Saved final model checkpoint to {checkpoint_path}")
+    print(f"Best eval score achieved: {best_eval_score:.1f} (saved to {best_checkpoint_path})")
 
     training_data.plot_individual_loss()
     training_data.plot_total_loss()
@@ -97,7 +70,7 @@ def run_system():
 
 
 # Function for running a single epoch of the RL system
-def run_epoch(system_config: SystemConfig, network_manager: NetworkManager, game_manager: GameManager):
+def run_epoch(system_config: SystemConfig, network_manager: NetworkManager, game_manager: GameManager) -> float:
     episode_rewards = []
     for game_num in range(system_config.games_in_epoch):
         print(f"Starting game {game_num + 1}/{system_config.games_in_epoch}...")
@@ -140,31 +113,30 @@ def play_game(system_config: SystemConfig, network_manager: NetworkManager, visu
         game.save_node_data(start_node)
 
         if system_config.visualize and visualizer is not None:
-            visualizer.update_grid(game.find_state())
+            visualizer.update_grid(game.find_state(), score=sum(game.reward_history))
             visualizer.display()
 
     return game
 
 
 # Function for training the neural network based on the collected game data
-def train_network(system_config: SystemConfig, network_manager: NetworkManager, game_manager: GameManager, optimizer: torch.optim.Optimizer, training_data: PlotTrainingResults):
+def train_network(system_config: SystemConfig, network_manager: NetworkManager, game_manager: GameManager, optimizer: torch.optim.Optimizer, training_data: PlotTrainingResults) -> float:
     entropy_log = []
     for step in range(system_config.training_steps):
         batch = game_manager.find_batch()
         step_entropy = training_cycle(system_config, network_manager, batch, optimizer, training_data, step)
-        if step_entropy is not None:
-            entropy_log.append(step_entropy)
+        entropy_log.append(step_entropy)
     return float(np.mean(entropy_log)) if entropy_log else 0.0
 
 
 # Function for running one training cycle of the neural network based on a batch of game data
-def training_cycle(system_config: SystemConfig, network_manager: NetworkManager, batch, optimizer: torch.optim.Optimizer, training_data: PlotTrainingResults, step: int | None = None):
+def training_cycle(system_config: SystemConfig, network_manager: NetworkManager, batch: tuple, optimizer: torch.optim.Optimizer, training_data: PlotTrainingResults, step: int | None = None) -> float:
     
-    def loss_function():
+    def loss_function() -> tuple[torch.Tensor, float]:
         mse = torch.nn.MSELoss()
 
         def masked_policy_loss(policy_logits: torch.Tensor, policy_target: torch.Tensor) -> torch.Tensor:
-            # Ignore absorbing-state rows where target is all zeros.
+            # Ignore absorbing-state rows where target is all zeros
             valid_mask = policy_target.sum(dim=-1) > 0.0
             if valid_mask.any():
                 log_probs = F.log_softmax(policy_logits[valid_mask], dim=-1)
@@ -230,10 +202,10 @@ def training_cycle(system_config: SystemConfig, network_manager: NetworkManager,
         training_data.reward_loss.append(total_reward_loss)
         training_data.policy_loss.append(total_policy_loss)
 
-        # Diagnostic: average entropy of valid policy targets in this batch (higher = more uniform targets).
+        # Diagnostic: average entropy of valid policy targets in this batch (higher = more uniform targets)
         mean_target_entropy = float(np.mean(entropy_values))
 
-        # Policy prediction entropy: if this stays near ln(3)=1.09 the policy head is not differentiating actions.
+        # Policy prediction entropy: if this stays near ln(action_space_size) the policy head is not differentiating actions
         with torch.no_grad():
             init_pred_probs = F.softmax(policy_pred_init, dim=-1)
             mean_pred_entropy = float((-init_pred_probs * torch.log(init_pred_probs + 1e-8)).sum(dim=-1).mean().item())
@@ -249,6 +221,54 @@ def training_cycle(system_config: SystemConfig, network_manager: NetworkManager,
     torch.nn.utils.clip_grad_norm_(network_manager.parameters(), max_norm=5.0)
     optimizer.step()
     return mean_entropy
+
+
+# NB! Only for debugging the Coin Game environment and network, not a general evaluation function.
+# Function for evaluating the network during training by checking the predicted values for two controlled states, 
+# one with a coin near the paddle and one with an empty grid, 
+# to verify that the value network is learning meaningful spatial relationships 
+# Also prints the predicted values for each action from the near-coin state to check if the dynamics network is differentiating actions
+def value_diagnostic(system_config: SystemConfig, network_manager: NetworkManager):
+    
+    # Evaluates two controlled states after each reporting epoch to verify the value network is learning meaningful spatial relationships:
+    
+    #  - V(coin_near): paddle centred, one coin directly above the paddle
+    #  - V(empty):     same paddle, no coins at all
+    
+    # If the value network is healthy, V(coin_near) should exceed V(empty) and grow larger over training
+    # Also prints the one-step-ahead value predicted by DynNet+ValNet for each action from the near-coin state, which tells us whether DynNet is differentiating actions
+
+    g = system_config.grid_size
+    c = g // 2  # paddle centre column
+
+    # State A: coin one row above the paddle centre
+    state_near = np.zeros((3, g, g), dtype=np.float32)
+    state_near[0, g - 1, c - 1:c + 2] = 1.0   # paddle (3 cells wide)
+    state_near[1, g - 2, c]            = 1.0   # coin directly above centre
+
+    # State B: same paddle, no coins
+    state_empty = np.zeros((3, g, g), dtype=np.float32)
+    state_empty[0, g - 1, c - 1:c + 2] = 1.0
+
+    network_manager.eval()
+    with torch.no_grad():
+        abs_near, _, v_near, _ = network_manager.initial_inference(torch.from_numpy(state_near))
+        _,        _, v_empty, _ = network_manager.initial_inference(torch.from_numpy(state_empty))
+        v_near  = float(np.asarray(v_near).flat[0])
+        v_empty = float(np.asarray(v_empty).flat[0])
+
+        action_names = ['left', 'right', 'stay']
+        v_next = []
+        for a in range(system_config.action_space_size):
+            _, _, v_a, _ = network_manager.recurrent_inference(abs_near, a)
+            v_next.append(float(np.asarray(v_a).flat[0]))
+    network_manager.train()
+
+    act_str = '  '.join(
+        f"V_{action_names[i]}={v_next[i]:+.3f}" for i in range(system_config.action_space_size)
+    )
+    print(f"  [Diag] V(coin_near)={v_near:+.3f}  V(empty)={v_empty:+.3f}  "
+          f"diff={v_near - v_empty:+.3f}  |  {act_str}")
             
 
 
