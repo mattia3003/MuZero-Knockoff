@@ -5,12 +5,13 @@ import numpy as np
 
 plt.ion()  # Enable interactive mode for dynamic updates
 
+# Class for visualizing the Coin Game environment using matplotlib
 class Visualizer():
     def __init__(self, grid_size: int):
-        self.grid_size = grid_size
+        self.grid_size: int = grid_size
         self.fig, self.ax = plt.subplots(1)
-        self.fig.suptitle('Coin Game')
     
+    # Function to create the grid and set up the plot
     def create_grid(self):
         self.ax.set_xticks(np.arange(0, self.grid_size + 1, 1))
         self.ax.set_yticks(np.arange(0, self.grid_size + 1, 1))
@@ -20,6 +21,7 @@ class Visualizer():
         self.ax.invert_yaxis()
         self.ax.set_aspect('equal', adjustable='box')
     
+    # Functions to place game elements on the grid
     def place_coin(self, column: int, row: int):
         self.ax.plot(column + 0.5, row + 0.5, 'yo')  # Place a yellow coin at the specified position
     
@@ -29,9 +31,14 @@ class Visualizer():
     def place_paddle(self, column: int, row: int):
         self.ax.plot(column + 0.5, row + 0.5, 'bs')  # Place a blue paddle at the specified position
 
-    def update_grid(self, grid_state: np.ndarray):
+    # Function to update the grid with the current game state and score
+    def update_grid(self, grid_state: np.ndarray, score: float = None):
         self.ax.clear()
         self.create_grid()
+        title = 'Coin Game'
+        if score is not None:
+            title += f'   Score: {int(score)}'
+        self.ax.set_title(title, fontsize=12)
 
         # Support both legacy single-grid encoding and channelized encoding.
         if grid_state.ndim == 3 and grid_state.shape[0] >= 3:
@@ -53,8 +60,9 @@ class Visualizer():
     
     def display(self):
         self.fig.show()
-        plt.pause(0.8)
+        plt.pause(0.5)
 
+# Test code for the visualizer
 if __name__ == "__main__":
     visualizer = Visualizer(10)
     visualizer.create_grid()

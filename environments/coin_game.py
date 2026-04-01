@@ -6,20 +6,26 @@ import numpy as np
 # -5 = bomb marker on grid (penalty defined by self.bomb_penalty)
 # 1 = paddle (agent) 
 
+# NB! Current implementation have bombs turned off
+# To add bombs, set self.coin_spawn_probability < 1.0
+# A new model will have to be trained if bombs are introduced
+
+# Class for the Coin Game environment
 class CoinGame():
     def __init__(self, grid_size: int, grid_state: np.ndarray = None):
-        self.grid_size = grid_size
+        self.grid_size: int = grid_size
         # Curriculum-friendly spawn process: at most one object appears per step.
-        self.spawn_probability = 0.4   # enough coins that staying-still is clearly suboptimal vs tracking them
-        self.coin_spawn_probability = 1.0  # coins only for now: bombs add conflicting gradients that prevent policy learning
+        self.spawn_probability: float = 0.4   # enough coins that staying-still is clearly suboptimal vs tracking them
+        self.coin_spawn_probability: float = 1.0  # coins only for now: bombs add conflicting gradients that prevent policy learning
+                                           # lowering the coin spawn probability will reintroduce bombs
 
-        self.coin_reward = 1
-        self.bomb_penalty = -2
+        self.coin_reward: int = 1
+        self.bomb_penalty: int = -2
 
         # End episodes that become clearly bad to improve learning signal.
-        self.termination_reward_threshold = -20
-        self.cumulative_reward = 0
-        self.done = False
+        self.termination_reward_threshold: int = -20
+        self.cumulative_reward: int = 0
+        self.done: bool = False
 
         if grid_state is None:
             self.grid_state = np.zeros((grid_size, grid_size), dtype=int)
@@ -33,6 +39,7 @@ class CoinGame():
             else:
                 self.paddle_center = self.grid_size // 2
 
+    # Function for placing the paddle at the specified center column
     def _place_paddle(self, center_column: int):
         bottom_row = self.grid_size - 1
         self.grid_state[bottom_row] = 0
@@ -117,7 +124,7 @@ class CoinGame():
         self.grid_state[x, y] = -5
 
 
-# Test the CoinGame environment
+# Test code for the CoinGame environment
 if __name__ == "__main__":
     #Init the game with a grid size of 10
     grid_size = 10
